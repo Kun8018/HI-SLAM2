@@ -1,4 +1,4 @@
-a# Byte-compiled / optimized / DLL files
+# Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
 *$py.class
@@ -156,3 +156,6 @@ cache
 data
 figures/*.pdf
 outputs
+
+# macOS
+.DS_Store
