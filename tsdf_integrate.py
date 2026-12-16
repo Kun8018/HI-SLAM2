@@ -27,14 +27,14 @@ def load_intrinsic_extrinsic(result, stamps):
 
 def integrate(depth_file_names, color_file_names, intrinsic, extrinsic, args):
     n_files = len(depth_file_names)
-    device = o3d.core.Device('cuda:0')
+    device = o3d.core.Device('cpu:0') if args.cpu_extract else o3d.core.Device('cuda:0')
 
     vbg = o3d.t.geometry.VoxelBlockGrid(
         attr_names=('tsdf', 'weight', 'color'),
         attr_dtypes=(o3d.core.float32, o3d.core.float32, o3d.core.float32),
         attr_channels=((1), (1), (3)),
         voxel_size=args.voxel_size,
-        block_count=100000,
+        block_count=40000,
         device=device
     )
 
@@ -67,6 +67,7 @@ if __name__ == '__main__':
     parser.add_argument('--depth_scale', type=float, default=6553.5, help='Depth scale')
     parser.add_argument('--depth_max', type=float, default=5.0, help='Maximum depth')
     parser.add_argument('--weight', type=float, default=[1], nargs='+', help='Weight threshold')
+    parser.add_argument('--cpu_extract', action='store_true', help='Extract triangle mesh on CPU to avoid CUDA OOM at fine voxel sizes')
     args = parser.parse_args()
 
     depth_file_names = sorted(glob(f'{args.result}/renders/depth_after_opt/*'))

@@ -85,6 +85,9 @@ if __name__ == '__main__':
     parser.add_argument("--config", type=str, help="path to configuration file")
     parser.add_argument("--output", default='outputs/demo', help="path to save output")
     parser.add_argument("--gtdepthdir", type=str, default=None, help="optional for evaluation, assumes 16-bit depth scaled by 6553.5")
+    parser.add_argument("--gt_pose", type=str, default=None, help="optional path to GT trajectory (TUM format) for Phase 2 GT-pose ablation")
+    parser.add_argument("--use_gt_depth", action="store_true", help="with --gt_pose and --gtdepthdir, feed GT depth directly to 3DGS backend")
+    parser.add_argument("--gt_depth_scale", type=float, default=6553.5, help="scale factor for 16-bit GT depth images (Replica: 6553.5, ScanNet: 1000.0)")
 
     parser.add_argument("--weights", default=os.path.join(os.path.dirname(__file__), "pretrained_models/droid.pth"))
     parser.add_argument("--buffer", type=int, default=-1, help="number of keyframes to buffer (default: 1/10 of total frames)")

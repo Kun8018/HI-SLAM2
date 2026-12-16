@@ -12,7 +12,7 @@ from gaussian.renderer import render
 from gaussian.utils.loss_utils import l1_loss, ssim
 from gaussian.scene.gaussian_model import GaussianModel
 from gaussian.utils.graphics_utils import getProjectionMatrix2
-from gaussian.utils.slam_utils import update_pose, to_se3_vec, get_loss_normal, get_loss_mapping_rgbd
+from gaussian.utils.slam_utils import update_pose, to_se3_vec, get_loss_normal, get_loss_mapping_rgbd, depth_reg, compute_multiview_depth_confidence
 from gaussian.utils.camera_utils import Camera
 from gaussian.utils.eval_utils import eval_rendering, eval_rendering_kf
 from gaussian.gui import gui_utils, slam_gui
@@ -67,6 +67,29 @@ class GSBackEnd(mp.Process):
         self.size_threshold = self.config["Training"]["size_threshold"]
         self.window_size = self.config["Training"]["window_size"]
         self.lambda_dnormal = self.config["Training"]["lambda_dnormal"]
+        self.fix_pose = self.config["Training"].get("fix_pose", False)
+        self.scale_reg_type = self.config["Training"].get("scale_reg_type", "isotropic")
+        self.lambda_scale_reg = self.config["Training"].get("lambda_scale_reg", 10.0)
+        self.apply_scale_reg_in_refinement = self.config["Training"].get("apply_scale_reg_in_refinement", False)
+        self.lambda_depth_reg = self.config["Training"].get("lambda_depth_reg", 0.0)
+        self.apply_depth_reg_in_refinement = self.config["Training"].get("apply_depth_reg_in_refinement", True)
+        self.use_mv_depth_conf = self.config["Training"].get("use_mv_depth_conf", False)
+        self.use_mv_init_filter = self.config["Training"].get("use_mv_init_filter", False)
+        self.mv_sigma_rel = self.config["Training"].get("mv_sigma_rel", 0.03)
+        self.mv_init_thresh = self.config["Training"].get("mv_init_thresh", 0.3)
+        self.mv_num_refs = self.config["Training"].get("mv_num_refs", 4)
+
+    def get_scale_reg_loss(self):
+        if self.scale_reg_type == "none" or self.lambda_scale_reg <= 0:
+            return 0.0
+        scaling = self.gaussians.get_scaling
+        if self.scale_reg_type == "flat":
+            return self.lambda_scale_reg * scaling.min(dim=1).values.mean()
+        elif self.scale_reg_type == "isotropic":
+            isotropic_loss = torch.abs(scaling - scaling.mean(dim=1).view(-1, 1))
+            return self.lambda_scale_reg * isotropic_loss.mean()
+        else:
+            raise ValueError(f"Unknown scale_reg_type: {self.scale_reg_type}")
 
 
     def process_track_data(self, packet):
@@ -110,9 +133,31 @@ class GSBackEnd(mp.Process):
                     self.initialized = True
                 elif idx not in self.viewpoints:
                     self.viewpoints[idx] = viewpoint
-                    self.add_next_kf(idx, viewpoint, depth_map=packet["depths"][i].numpy())
+                    depth_np = packet["depths"][i].numpy()
+                    if self.use_mv_depth_conf or self.use_mv_init_filter:
+                        ref_views = [self.viewpoints[k] for k in self.current_window if k != idx and k in self.viewpoints][:self.mv_num_refs]
+                        mv_conf = compute_multiview_depth_confidence(viewpoint, ref_views, sigma_rel=self.mv_sigma_rel)
+                        if mv_conf is not None:
+                            viewpoint.mv_depth_conf = mv_conf.cpu()
+                            if self.use_mv_init_filter:
+                                conf_np = viewpoint.mv_depth_conf.squeeze(0).numpy()
+                                valid_orig = depth_np > 0.01
+                                valid_keep = valid_orig & (conf_np >= self.mv_init_thresh)
+                                if valid_orig.sum() > 0 and (valid_keep.sum() / valid_orig.sum()) >= 0.2:
+                                    depth_np = np.where(valid_keep, depth_np, 0.0).astype(np.float32)
+                    self.add_next_kf(idx, viewpoint, depth_map=depth_np)
                 else:
                     self.viewpoints[idx] = viewpoint
+
+        if self.use_mv_depth_conf and len(self.current_window) > 1:
+            for kf_idx in self.current_window:
+                if kf_idx not in self.viewpoints:
+                    continue
+                target_v = self.viewpoints[kf_idx]
+                ref_views = [self.viewpoints[k] for k in self.current_window if k != kf_idx and k in self.viewpoints][:self.mv_num_refs]
+                mv_conf = compute_multiview_depth_confidence(target_v, ref_views, sigma_rel=self.mv_sigma_rel)
+                if mv_conf is not None:
+                    target_v.mv_depth_conf = mv_conf.cpu()
 
         self.map(self.current_window, iters=10)
         # self.map(self.current_window, iters=1, prune=True)
@@ -232,15 +277,15 @@ class GSBackEnd(mp.Process):
                     render_pkg["depth"],
                     render_pkg["n_touched"])
 
-                loss_mapping += self.lambda_dnormal * get_loss_normal(depth, viewpoint) / 10.
+                loss_mapping += self.lambda_dnormal * get_loss_normal(depth, viewpoint, self.config) / 10.
                 loss_mapping += get_loss_mapping_rgbd(self.config, image, depth, viewpoint)
+                if self.lambda_depth_reg > 0:
+                    loss_mapping += self.lambda_depth_reg * depth_reg(depth, viewpoint.original_image.cuda())
                 viewspace_point_tensor_acm.append(viewspace_point_tensor)
                 visibility_filter_acm.append(visibility_filter)
                 radii_acm.append(radii)
 
-            scaling = self.gaussians.get_scaling
-            isotropic_loss = torch.abs(scaling - scaling.mean(dim=1).view(-1, 1))
-            loss_mapping += 10 * isotropic_loss.mean()
+            loss_mapping += self.get_scale_reg_loss()
             loss_mapping.backward()
             ## Deinsifying / Pruning Gaussians
             with torch.no_grad():
@@ -277,14 +322,15 @@ class GSBackEnd(mp.Process):
 
         opt_params = []
         for view in self.viewpoints.values():
-            opt_params.append({
-                    "params": [view.cam_rot_delta],
-                    "lr": self.config["opt_params"]["pose_lr"],
-                    "name": "rot_{}".format(view.uid)})
-            opt_params.append({
-                    "params": [view.cam_trans_delta],
-                    "lr": self.config["opt_params"]["pose_lr"],
-                    "name": "trans_{}".format(view.uid)})
+            if not self.fix_pose:
+                opt_params.append({
+                        "params": [view.cam_rot_delta],
+                        "lr": self.config["opt_params"]["pose_lr"],
+                        "name": "rot_{}".format(view.uid)})
+                opt_params.append({
+                        "params": [view.cam_trans_delta],
+                        "lr": self.config["opt_params"]["pose_lr"],
+                        "name": "trans_{}".format(view.uid)})
             if self.config["Training"]["compensate_exposure"]:
                 opt_params.append({
                         "params": [view.exposure_a],
@@ -294,7 +340,7 @@ class GSBackEnd(mp.Process):
                         "params": [view.exposure_b],
                         "lr": self.config["opt_params"]["exposure_lr"],
                         "name": "exposure_b_{}".format(view.uid)})
-        self.keyframe_optimizers = torch.optim.Adam(opt_params)
+        self.keyframe_optimizers = torch.optim.Adam(opt_params) if len(opt_params) > 0 else None
 
         for iteration in (pbar := trange(1, iteration_total + 1)):
             viewpoint_idx_stack = list(self.viewpoints.keys())
@@ -307,19 +353,25 @@ class GSBackEnd(mp.Process):
             gt_image = viewpoint_cam.original_image.cuda()
             loss = (1.0 - self.opt_params.lambda_dssim) * l1_loss(image, gt_image) + self.opt_params.lambda_dssim * (1.0 - ssim(image, gt_image))
             loss += get_loss_mapping_rgbd(self.config, image, depth, viewpoint_cam)
+            if self.lambda_depth_reg > 0 and self.apply_depth_reg_in_refinement:
+                loss += self.lambda_depth_reg * depth_reg(depth, gt_image)
+            if self.apply_scale_reg_in_refinement:
+                loss += self.get_scale_reg_loss()
             if iteration < 7000:
-                loss += self.lambda_dnormal * get_loss_normal(depth, viewpoint_cam)
+                loss += self.lambda_dnormal * get_loss_normal(depth, viewpoint_cam, self.config)
             else:
-                loss += self.lambda_dnormal * get_loss_normal(depth, viewpoint_cam) / 2
+                loss += self.lambda_dnormal * get_loss_normal(depth, viewpoint_cam, self.config) / 2
             loss.backward()
             with torch.no_grad():
                 self.gaussians.optimizer.step()
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
                 lr = self.gaussians.update_learning_rate(iteration)
 
-                self.keyframe_optimizers.step()
-                self.keyframe_optimizers.zero_grad(set_to_none=True)
-                update_pose(viewpoint_cam)
+                if self.keyframe_optimizers is not None:
+                    self.keyframe_optimizers.step()
+                    self.keyframe_optimizers.zero_grad(set_to_none=True)
+                if not self.fix_pose:
+                    update_pose(viewpoint_cam)
 
             if self.use_gui and iteration % 50 == 0:
                 self.q_main2vis.put(gui_utils.GaussianPacket(gaussians=clone_obj(self.gaussians)))
